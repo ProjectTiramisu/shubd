@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: BSD-2-Clause
+description="Open sensor hub daemon (BCM4773)"
+supervisor=supervise-daemon
+# no network for it
+command=/usr/bin/unshare
+command_args="-n /usr/local/sbin/shubd"
+pidfile=/run/shubd.pid
+respawn_delay=5
+respawn_max=0
+output_log=/var/log/shubd.log
+error_log=/var/log/shubd.log
+
+depend() {
+	need localmount
+	after modules udev
+	before iio-sensor-proxy
+}
+
+start_pre() {
+	modprobe -q bcm4773_sensorhub
+	for i in 1 2 3 4 5; do
+		ls -d /sys/bus/spi/drivers/bcm4773/spi* >/dev/null 2>&1 && return 0
+		sleep 1
+	done
+	eerror "sensor hub driver not bound"
+	return 1
+}

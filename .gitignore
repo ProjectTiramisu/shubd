@@ -1,0 +1,23 @@
+# build output
+/shubd
+/tests/shub-protocol-test
+*.o
+*.ko
+
+# samsung's and broadcom's, never commit these
+*.patch
+!/kernel/*.patch
+/binary/
+lhd
+*.img
+*.bin
+
+# test results
+result.txt
+shubd.log
+sleep.txt
+
+# editor leftovers
+*.swp
+*~
+.vscode/

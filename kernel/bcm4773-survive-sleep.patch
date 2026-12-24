@@ -1,0 +1,263 @@
+From: Local build <root@localhost.localdomain>
+Subject: [PATCH] misc: bcm4773: make the sensor hub survive system sleep
+
+The daemon passes the suspend and resume commands on to the hub, but they
+were sent from the device callbacks, when user space is frozen already. The
+hub got both together after waking up, and stopped answering with one of the
+two daemons. Send them from a PM notifier, like the vendor driver.
+
+Keep the transfer work from enabling the interrupt again while suspending,
+and don't run the idle work, which sends commands too, without user space.
+
+If the hub doesn't answer three commands in a row, ask the daemon to reset
+it, instead of failing forever.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/misc/bcm4773/bcm4773-core.c b/drivers/misc/bcm4773/bcm4773-core.c
+index b7e18a7..976346c 100644
+--- a/drivers/misc/bcm4773/bcm4773-core.c
++++ b/drivers/misc/bcm4773/bcm4773-core.c
+@@ -35,6 +35,7 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/spi/spi.h>
++#include <linux/suspend.h>
+ #include <linux/uaccess.h>
+ #include <linux/unaligned.h>
+ 
+@@ -153,7 +154,8 @@ static void bcm4773_enable_irq(struct bcm4773 *bcm)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&bcm->irq_lock, flags);
+-	if (!bcm->irq_enabled && !bcm->stopping && bcm->tty.busy) {
++	if (!bcm->irq_enabled && !bcm->stopping && !bcm->suspended &&
++	    bcm->tty.busy) {
+ 		bcm->irq_enabled = true;
+ 		enable_irq(bcm->irq);
+ 	}
+@@ -190,6 +192,7 @@ static void bcm4773_xfer_work(struct work_struct *work)
+ 		if (gpiod_get_value(bcm->host_req)) {
+ 			if (bcm4773_ssi_rx(bcm, &len))
+ 				break;
++			bcm->last_rx = jiffies;
+ 			bcm4773_parse(bcm, bcm->rx + 2, len);
+ 		}
+ 
+@@ -711,7 +714,11 @@ int bcm4773_send_sensor_packet(struct bcm4773 *bcm, const void *buf,
+ /* ask lhd to reset the hub (and download the patch again) */
+ void bcm4773_request_reset(struct bcm4773 *bcm)
+ {
+-	dev_warn(bcm->dev, "requesting a sensor hub reset\n");
++	dev_warn(bcm->dev,
++		 "requesting a sensor hub reset (last data %u ms ago, host_req %d, unsent %u + %u)\n",
++		 jiffies_to_msecs(jiffies - bcm->last_rx),
++		 gpiod_get_value(bcm->host_req),
++		 kfifo_len(&bcm->sensor.fifo), kfifo_len(&bcm->txfifo));
+ 	bcm->resets++;
+ 	bcm4773_cdev_push(&bcm->control, BBD_CTRL_RESET_REQ,
+ 			  sizeof(BBD_CTRL_RESET_REQ));
+@@ -841,6 +848,28 @@ static void bcm4773_cdev_exit(struct bcm4773_cdev *cd)
+ 	kfifo_free(&cd->fifo);
+ }
+ 
++/*
++ * The daemon has to pass the suspend and resume commands on to the hub, so
++ * they are sent while user space is running, not from the device callbacks.
++ */
++static int bcm4773_pm_notify(struct notifier_block *nb, unsigned long event,
++			     void *data)
++{
++	struct bcm4773 *bcm = container_of(nb, struct bcm4773, pm_nb);
++
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++		bcm4773_ssp_suspend(bcm->ssp);
++		msleep(20);	/* like the vendor driver: let it reach the hub */
++		break;
++	case PM_POST_SUSPEND:
++		bcm4773_ssp_resume(bcm->ssp);
++		break;
++	}
++
++	return NOTIFY_OK;
++}
++
+ static int bcm4773_probe(struct spi_device *spi)
+ {
+ 	struct device *dev = &spi->dev;
+@@ -934,9 +963,16 @@ static int bcm4773_probe(struct spi_device *spi)
+ 	if (ret)
+ 		goto err_patch;
+ 
++	bcm->pm_nb.notifier_call = bcm4773_pm_notify;
++	ret = register_pm_notifier(&bcm->pm_nb);
++	if (ret)
++		goto err_ssp;
++
+ 	dev_info(dev, "BCM4773 sensor hub, patch %s\n", bcm->patch_name);
+ 	return 0;
+ 
++err_ssp:
++	bcm4773_ssp_exit(bcm);
+ err_patch:
+ 	misc_deregister(&bcm->patch);
+ err_control:
+@@ -967,6 +1003,7 @@ static void bcm4773_remove(struct spi_device *spi)
+ {
+ 	struct bcm4773 *bcm = spi_get_drvdata(spi);
+ 
++	unregister_pm_notifier(&bcm->pm_nb);
+ 	bcm4773_stop(bcm);
+ 	bcm4773_ssp_exit(bcm);
+ 	misc_deregister(&bcm->patch);
+@@ -987,10 +1024,12 @@ static void bcm4773_shutdown(struct spi_device *spi)
+ static int bcm4773_suspend(struct device *dev)
+ {
+ 	struct bcm4773 *bcm = dev_get_drvdata(dev);
++	unsigned long flags;
+ 
+-	if (bcm->ssp)
+-		bcm4773_ssp_suspend(bcm->ssp);
+ 	/* the hub keeps running; host_req stays a wakeup source */
++	spin_lock_irqsave(&bcm->irq_lock, flags);
++	bcm->suspended = true;	/* keeps the work from enabling it again */
++	spin_unlock_irqrestore(&bcm->irq_lock, flags);
+ 	bcm4773_disable_irq(bcm);
+ 	flush_workqueue(bcm->wq);
+ 
+@@ -1000,10 +1039,12 @@ static int bcm4773_suspend(struct device *dev)
+ static int bcm4773_resume(struct device *dev)
+ {
+ 	struct bcm4773 *bcm = dev_get_drvdata(dev);
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&bcm->irq_lock, flags);
++	bcm->suspended = false;
++	spin_unlock_irqrestore(&bcm->irq_lock, flags);
+ 	bcm4773_enable_irq(bcm);
+-	if (bcm->ssp)
+-		bcm4773_ssp_resume(bcm->ssp);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/misc/bcm4773/bcm4773-ssp.c b/drivers/misc/bcm4773/bcm4773-ssp.c
+index 48241bc..3fa7c5a 100644
+--- a/drivers/misc/bcm4773/bcm4773-ssp.c
++++ b/drivers/misc/bcm4773/bcm4773-ssp.c
+@@ -70,6 +70,7 @@
+ #define SSP_HDR_LEN		9
+ #define SSP_TIMEOUT_MS		1000
+ #define SSP_IDLE_MS		5000
++#define SSP_MAX_TIMEOUTS	3	/* in a row, then reset the hub */
+ #define SSP_MAX_DATA		2048
+ 
+ /* the hub's sensor types */
+@@ -191,6 +192,7 @@ struct bcm4773_ssp {
+ 
+ 	struct ssp_sensor *sensors[6];
+ 	int nsensors;
++	unsigned int timeouts;		/* in a row; lock held */
+ };
+ 
+ struct ssp_msg {
+@@ -261,8 +263,14 @@ static int ssp_xfer(struct bcm4773_ssp *ssp, u8 cmd, u16 options, u32 data,
+ 
+ 	if (ret) {
+ 		dev_err(ssp->dev, "instruction %#x: %d\n", cmd, ret);
++		if (ret == -ETIMEDOUT && ++ssp->timeouts >= SSP_MAX_TIMEOUTS) {
++			/* it's gone: the daemon starts it again */
++			ssp->timeouts = 0;
++			bcm4773_request_reset(ssp->bcm);
++		}
+ 		return ret;
+ 	}
++	ssp->timeouts = 0;
+ 	return msg.status;
+ }
+ 
+@@ -630,6 +638,13 @@ void bcm4773_ssp_on_mcu_ready(struct bcm4773_ssp *ssp, bool ready)
+ 		ssp_finish(ssp, -ENODEV);
+ }
+ 
++/* freezable: without user space nobody passes the commands on */
++static void ssp_queue_idle_work(struct bcm4773_ssp *ssp)
++{
++	queue_delayed_work(system_freezable_wq, &ssp->idle_work,
++			   msecs_to_jiffies(SSP_IDLE_MS));
++}
++
+ /* switch off the sensors nobody read for a while */
+ static void ssp_idle_work(struct work_struct *work)
+ {
+@@ -657,12 +672,14 @@ static void ssp_idle_work(struct work_struct *work)
+ 	mutex_unlock(&ssp->lock);
+ 
+ 	if (active)
+-		schedule_delayed_work(&ssp->idle_work,
+-				      msecs_to_jiffies(SSP_IDLE_MS));
++		ssp_queue_idle_work(ssp);
+ }
+ 
+ void bcm4773_ssp_suspend(struct bcm4773_ssp *ssp)
+ {
++	/* nobody can answer it once user space is frozen */
++	cancel_delayed_work_sync(&ssp->idle_work);
++
+ 	mutex_lock(&ssp->lock);
+ 	if (ssp->initialized)
+ 		ssp_xfer(ssp, AP_STATUS_SUSPEND, AP2HUB_WRITE, 0, NULL, 0);
+@@ -675,6 +692,7 @@ void bcm4773_ssp_resume(struct bcm4773_ssp *ssp)
+ 	if (ssp->initialized)
+ 		ssp_xfer(ssp, AP_STATUS_RESUME, AP2HUB_WRITE, 0, NULL, 0);
+ 	mutex_unlock(&ssp->lock);
++	ssp_queue_idle_work(ssp);
+ }
+ 
+ /* ----------------------------------------------------------------------
+@@ -703,8 +721,7 @@ static int ssp_sensor_get(struct ssp_sensor *s)
+ 		ret = ssp_sensor_add(s);
+ 		if (!ret)
+ 			s->enabled = true;
+-		schedule_delayed_work(&ssp->idle_work,
+-				      msecs_to_jiffies(SSP_IDLE_MS));
++		ssp_queue_idle_work(ssp);
+ 	}
+ 	mutex_unlock(&ssp->lock);
+ 	if (ret)
+@@ -1057,7 +1074,11 @@ void bcm4773_ssp_exit(struct bcm4773 *bcm)
+ 
+ 	if (!ssp)
+ 		return;
+-	ssp->ready = false;
++	WRITE_ONCE(ssp->ready, false);
+ 	cancel_work_sync(&ssp->init_work);
++	/* readers don't start the idle work again */
++	mutex_lock(&ssp->lock);
++	ssp->initialized = false;
++	mutex_unlock(&ssp->lock);
+ 	cancel_delayed_work_sync(&ssp->idle_work);
+ }
+diff --git a/drivers/misc/bcm4773/bcm4773.h b/drivers/misc/bcm4773/bcm4773.h
+index 5025ec4..ed60705 100644
+--- a/drivers/misc/bcm4773/bcm4773.h
++++ b/drivers/misc/bcm4773/bcm4773.h
+@@ -12,6 +12,7 @@
+ #include <linux/kfifo.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mutex.h>
++#include <linux/notifier.h>
+ #include <linux/spinlock.h>
+ #include <linux/types.h>
+ #include <linux/wait.h>
+@@ -58,7 +59,10 @@ struct bcm4773 {
+ 	struct work_struct xfer_work;
+ 	spinlock_t irq_lock;		/* protects irq_enabled */
+ 	bool irq_enabled;
++	bool suspended;			/* irq_lock too */
+ 	bool stopping;
++	struct notifier_block pm_nb;
++	unsigned long last_rx;		/* jiffies, for the reset message */
+ 
+ 	u8 *tx;				/* SPI buffers, DMA safe */
+ 	u8 *rx;
